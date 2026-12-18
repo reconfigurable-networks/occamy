@@ -1,26 +1,31 @@
-CC := g++
+CXX ?= g++
 SRCDIR := src
 BUILDDIR := build
 TARGET := sim
- 
-SRCEXT := cpp
-SOURCES := $(shell find $(SRCDIR) -type f -name *.$(SRCEXT))
-OBJECTS := $(patsubst $(SRCDIR)/%,$(BUILDDIR)/%,$(SOURCES:.$(SRCEXT)=.o))
-CFLAGS := -g -std=c++20 # -Wall
-LIB := -L /usr/local/lib -L "$(CONDA_PREFIX)/lib" -lboost_program_options -lboost_system -lboost_filesystem -ltbb 
-# /opt/homebrew/Cellar/boost/1.86.0_1/lib -L /opt/homebrew/Cellar/tbb/2021.13.0/lib 
-INC := -I include -I "$(CONDA_PREFIX)/include"
-# LIB := -L /usr/local/lib -lboost_program_options -lboost_system -lboost_filesystem -ltbb
-# INC := -I include
+
+SOURCES := $(shell find $(SRCDIR) -type f -name '*.cpp')
+OBJECTS := $(patsubst $(SRCDIR)/%.cpp,$(BUILDDIR)/%.o,$(SOURCES))
+
+CXXFLAGS ?= -g
+CXXFLAGS += -std=c++20
+LDLIBS := -lboost_program_options -lboost_system -lboost_filesystem -ltbb
+
+# Extra search paths for boost and tbb, e.g.
+#   make CPPFLAGS=-I/opt/homebrew/include LDFLAGS=-L/opt/homebrew/lib
+# If a conda environment is active, its include and lib directories are used.
+ifneq ($(CONDA_PREFIX),)
+CPPFLAGS += -I"$(CONDA_PREFIX)/include"
+LDFLAGS += -L"$(CONDA_PREFIX)/lib"
+endif
 
 $(TARGET): $(OBJECTS)
-	@echo " $(CC) $^ -o $(TARGET) $(LIB)"; $(CC) $^ -o $(TARGET) $(LIB)
+	$(CXX) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 
-$(BUILDDIR)/%.o: $(SRCDIR)/%.$(SRCEXT)
+$(BUILDDIR)/%.o: $(SRCDIR)/%.cpp
 	@mkdir -p $(dir $@)
-	@echo " $(CC) $(CFLAGS) $(INC) -c -o $@ $<"; $(CC) $(CFLAGS) $(INC) -c -o $@ $<
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c -o $@ $<
 
 clean:
-	@echo " $(RM) -r $(BUILDDIR) $(TARGET)"; $(RM) -r $(BUILDDIR) $(TARGET)
+	$(RM) -r $(BUILDDIR) $(TARGET)
 
 .PHONY: clean
