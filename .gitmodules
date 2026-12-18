@@ -1,0 +1,7 @@
+[submodule "occamy-hardware-prototype/connectal"]
+	path = occamy-hardware-prototype/connectal
+	url = https://github.com/cambridgehackers/connectal
+	ignore = dirty
+[submodule "occamy-hardware-prototype/fpgamake"]
+	path = occamy-hardware-prototype/fpgamake
+	url = https://github.com/hanw/fpgamake

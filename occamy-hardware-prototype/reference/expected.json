@@ -1,0 +1,25 @@
+{
+ "fig5_bottom": {
+  "note": "Host cells delivered in 1000 timeslots by a 16-node network (goodput = cells / 16000). Token congestion control is disabled in both the prototype and the simulator for this experiment.",
+  "prototype_paper": {"2": 8438, "4": 8868},
+  "simulator_paper": {"2": 8438, "4": 8864},
+  "simulator_742ns": {"2": 8436, "4": 8868},
+  "simulator_note": "Occamy packet simulator (semi-ORNs commit 100c8ba) with --cc-strategy NONE, -n 16, -s 160e-9, -p 64, -d 742.4e-9, -t 1000, permutation traffic. The paper's simulator bars are reproduced exactly with a propagation delay of 6 timeslots (any -d above 800 ns and up to 960 ns); 742.4 ns, the value stated in the paper, gives the simulator_742ns values. Inputs and script: reference/simulator/."
+ },
+ "occamy_cc": {
+  "note": "6-node run of occamy-cc with RUN_ARGS '1 50 300 0 10 50 1500 8'. Round 1 is a warm-up: the NICs start before the switch has configured its first circuits, so no traffic flows.",
+  "nodes": 6,
+  "rounds": [
+   {"TIME SLOTS": [0, 0, 0, 0, 0, 0], "RECEIVED HOST PKT": [0, 0, 0, 0, 0, 0], "MAX BUFFER LEN": [0, 0, 0, 0, 0, 0]},
+   {"TIME SLOTS": [30, 30, 30, 30, 30, 30], "RECEIVED HOST PKT": [14, 15, 13, 14, 15, 13], "MAX BUFFER LEN": [3, 2, 3, 3, 2, 3]},
+   {"TIME SLOTS": [30, 30, 30, 30, 30, 30], "RECEIVED HOST PKT": [14, 15, 13, 14, 15, 13], "MAX BUFFER LEN": [3, 2, 3, 3, 2, 3]}
+  ],
+  "token_events": {
+   "tokens attached to sent cells": 144,
+   "token count decremented": 180,
+   "token count incremented": 288,
+   "forwarded cells chosen": 152,
+   "host cells chosen": 208
+  }
+ }
+}

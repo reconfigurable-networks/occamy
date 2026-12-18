@@ -1,0 +1,947 @@
+import Vector::*;
+import FIFO::*;
+import FIFOF::*;
+import ClientServer::*;
+import SpecialFIFOs::*;
+import BRAM::*;
+import GetPut::*;
+import DefaultValue::*;
+import Clocks::*;
+
+import Params::*;
+import ShaleUtil::*;
+import SchedulerTypes::*;
+import RingBufferTypes::*;
+import RingBuffer::*;
+import CellGenerator::*;
+import Mac::*;
+import PIEOQueue::*;
+
+`include "ConnectalProjectConfig.bsv"
+
+interface Scheduler;
+    // Responses to stats request?
+	interface Vector#(NUM_OF_ALTERA_PORTS, Get#(Bit#(64)))
+        time_slots_res;
+	// interface Vector#(NUM_OF_ALTERA_PORTS, Get#(Bit#(64)))
+    //     sent_host_pkt_res;
+	// interface Vector#(NUM_OF_ALTERA_PORTS, Get#(Bit#(64)))
+    //     sent_fwd_pkt_res;
+	interface Vector#(NUM_OF_ALTERA_PORTS, Get#(Bit#(64)))
+        received_host_pkt_res;
+	// interface Vector#(NUM_OF_ALTERA_PORTS, Get#(Bit#(64)))
+    //     received_fwd_pkt_res;
+	// interface Vector#(NUM_OF_ALTERA_PORTS, Get#(Bit#(64)))
+    //     received_corrupted_pkt_res;
+	interface Vector#(NUM_OF_ALTERA_PORTS, Get#(Bit#(64)))
+        received_wrong_dst_pkt_res;
+	interface Vector#(NUM_OF_ALTERA_PORTS, Get#(Bit#(64)))
+        latency_res;
+    interface Vector#(NUM_OF_ALTERA_PORTS, Get#(Bit#(64)))
+        max_fwd_buffer_length_res;
+
+    // // Stats
+    method Action timeSlotsCount();
+	// method Action sentHostPktCount();
+	// method Action sentFwdPktCount();
+	method Action receivedHostPktCount();
+	// method Action receivedFwdPktCount();
+	// method Action receivedCorruptedPktCount();
+	method Action receivedWrongDstPktCount();
+    method Action latency();
+    method Action max_fwd_buffer_length();
+
+    method Action start(ServerIndex first_host_index, Bit#(8) t);
+    method Action stop();
+endinterface
+
+module mkScheduler#(Mac mac, Vector#(NUM_OF_ALTERA_PORTS, CellGenerator) cell_generator,
+                Clock pcieClock, Reset pcieReset) (Scheduler);
+
+    Bool verbose = True;
+
+    Clock defaultClock <- exposeCurrentClock();
+    Reset defaultReset <- exposeCurrentReset();
+
+    Reg#(Bit#(8)) timeslot_len <- mkReg(0);
+
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(Bit#(1))) start_flag <- replicateM(mkReg(0));
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(Bit#(1))) running <- replicateM(mkReg(0));
+
+    // Clock for stats.
+    Reg#(Bit#(64)) current_time <- mkReg(0);
+    rule clk;
+        current_time <= current_time + 1;
+    endrule
+
+    /*------------------------------------------------------------------------------*/
+
+                                /* Init Path */
+            /* Takes 1 cycles to set coordinates + schedulte table. */
+
+    /*------------------------------------------------------------------------------*/
+
+    // New global topology for Occamy
+    // Occamy divides all nodes into k clusters, each cluster has N/k nodes
+    // Create a two dimensional array, where the first index is the cluster number, and the second index is the node number within that cluster
+    Vector#(NUM_OF_CLUSTERS,
+        Vector#(CLUSTER_SIZE, Reg#(ServerIndex))) 
+            global_top <- replicateM( replicateM( mkReg(defaultValue) ));
+
+    // Provide mapping from node ID to cluster ID and node ID within cluster.
+    Vector#(NUM_OF_SERVERS, Reg#(ServerIndex)) node_cluster_map <- replicateM(mkReg(0));
+    Vector#(NUM_OF_SERVERS, Reg#(ServerIndex)) node_id_map <- replicateM(mkReg(0));
+
+    // Node ID for each port.
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(ServerIndex)) host_index
+        <- replicateM(mkReg(maxBound));
+
+    // The schedule is a 3D matrix, indexed by host_idx, phase, slot_within_phase.
+    // The table need only contain schedules for the nodes on this device.
+	Vector#(NUM_OF_ALTERA_PORTS, Vector#(NUM_OF_PHASES, Vector#(PHASE_SIZE, Reg#(ServerIndex))))
+        schedule_table <- replicateM(replicateM(replicateM(mkReg(0))));
+
+    // Create global schedule with length GLOBAL_SCHED_LENGTH
+    Vector#(NUM_OF_CLUSTERS,
+        Vector#(GLOBAL_SCHED_LENGTH, Reg#(ServerIndex))) 
+            global_schedule <- replicateM( replicateM( mkReg(defaultValue) ));
+
+    // Create NUM_OF_CLUSTERS local schedules, one for each cluster
+    Vector#(NUM_OF_SERVERS,
+        Vector#(LOCAL_SCHED_LENGTH, Reg#(ServerIndex))) 
+            local_schedule <- replicateM( replicateM( mkReg(defaultValue) ));
+
+    // For Tx. Destination node of the next local flow we will send out, when there's an opportunity.
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(ServerIndex)) 
+        next_local_flow_idx <- replicateM(mkReg(0));
+
+    // Once on receiving start signal (and therefor host_index), set coordinates and load schedule into table for each port.
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(Bit#(1))) is_schedule_set <- replicateM(mkReg(0));
+    for (Integer i = 0; i < valueof(NUM_OF_ALTERA_PORTS); i = i + 1)
+    begin
+        rule populate_schedule_table (start_flag[i] == 1 && is_schedule_set[i] == 0);
+            for (Integer phase = 0; phase < valueof(NUM_OF_PHASES); phase = phase + 1)  // Phase
+            begin
+                for (Integer j = 0; j < valueof(PHASE_SIZE); j = j + 1)                 // Slot within phase
+                    schedule_table[i][phase][j] <= offset_node_in_phase(host_index[i], phase, j + 1);
+            end
+
+            // Init round robin for local flows to send.
+            next_local_flow_idx[i] <= fromInteger((i + 1) % valueof(NUM_OF_SERVERS));
+
+            is_schedule_set[i] <= 1;
+            host_index[i] <= fromInteger(i);
+            
+            // State is initialized, so now this port may run rx / tx / reconfig.
+            if (verbose)
+                $display("[SCHED %d] Init finished at abs time %d, cell size is %d, number of phases is %d",host_index[i], current_time, valueof(CELL_SIZE), valueof(NUM_OF_PHASES));
+            // running[i] <= 1;
+        endrule
+    end
+
+    // Initialize global_top, node_cluster_map, node_id_map.
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(Bit#(1))) is_global_top_set <- replicateM(mkReg(0));
+    for (Integer i = 0; i < valueof(NUM_OF_SERVERS); i = i + 1)
+    begin
+        rule set_global_top (is_global_top_set[i] == 0 && is_schedule_set[i] == 1);
+            Bit#(8) c   = truncate(host_index[i] / fromInteger(valueof(CLUSTER_SIZE)));
+            Bit#(8) idx = truncate(host_index[i] % fromInteger(valueof(CLUSTER_SIZE)));
+            node_cluster_map[i] <= extend(c);
+            node_id_map[i]      <= extend(idx);
+            global_top[c][idx]  <= host_index[i];
+
+            is_global_top_set[i] <= 1;
+            if (verbose)
+                $display("[SCHED %d] Global topology init finished at abs time %d",
+                        host_index[i], current_time);
+        endrule
+    end
+
+    // Initialize the global schedule for each cluster.
+    Vector#(NUM_OF_CLUSTERS, Reg#(Bit#(1))) is_global_sched_set <- replicateM(mkReg(0));
+    for (Integer i = 0; i < valueof(NUM_OF_CLUSTERS); i = i + 1)
+    begin
+        rule set_global_sched (is_global_sched_set[i] == 0 && is_global_top_set[i] == 1);
+            // TODO: This is a placeholder for intializing the global schedule based on user input
+            // For now this is just 1 + 1
+            // Intra-cluster timeslots, then one timeslot to cluster (i+1) % k.
+            for (Integer s = 0; s < valueof(GLOBAL_SCHED_LENGTH) - 1; s = s + 1)
+                global_schedule[i][s] <= fromInteger(i);
+            global_schedule[i][valueof(GLOBAL_SCHED_LENGTH) - 1] <= fromInteger((i+1) % valueof(NUM_OF_CLUSTERS));
+
+            is_global_sched_set[i] <= 1;
+            
+            if (verbose)
+                $display("[SCHED %d] Global schedule init finished at abs time %d",
+                        host_index[i], current_time);
+        endrule
+    end
+
+    // Initialize the local schedule for each node
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(Bit#(1))) is_local_sched_set <- replicateM(mkReg(0));
+    for (Integer i = 0; i < valueof(NUM_OF_ALTERA_PORTS); i = i + 1)
+    begin
+        rule set_local_sched (is_local_sched_set[i] == 0 && is_global_top_set[i] == 1 && is_global_sched_set[i / fromInteger(valueof(CLUSTER_SIZE))] == 1);
+            ServerIndex curr_id = node_id_map[host_index[i]];
+            ServerIndex curr_cluster = node_cluster_map[host_index[i]];
+            for (Integer j = 0; j < valueof(CLUSTER_SIZE) - 1; j = j + 1)
+            begin
+                ServerIndex curr_neigh_idx = (curr_id + fromInteger(j) + 1) % (fromInteger(valueof(CLUSTER_SIZE)));
+                ServerIndex curr_neigh = global_top[curr_cluster][curr_neigh_idx];
+                local_schedule[host_index[i]][j] <= curr_neigh;
+            end
+
+            is_local_sched_set[i] <= 1;
+            if (verbose)
+                $display("[SCHED %d] Local schedule init finished at abs time %d",
+                        host_index[i], current_time);
+
+            running[i] <= 1;
+        endrule
+    end
+
+    /* ---------------- Stats ----------------- */
+	Vector#(NUM_OF_ALTERA_PORTS, SyncFIFOIfc#(Bit#(64))) time_slots_fifo
+	        <- replicateM(mkSyncFIFO(1, defaultClock, defaultReset, pcieClock));
+	// Vector#(NUM_OF_ALTERA_PORTS, SyncFIFOIfc#(Bit#(64))) sent_host_pkt_fifo
+	//         <- replicateM(mkSyncFIFO(1, defaultClock, defaultReset, pcieClock));
+	// Vector#(NUM_OF_ALTERA_PORTS, SyncFIFOIfc#(Bit#(64))) sent_fwd_pkt_fifo
+	//         <- replicateM(mkSyncFIFO(1, defaultClock, defaultReset, pcieClock));
+	Vector#(NUM_OF_ALTERA_PORTS, SyncFIFOIfc#(Bit#(64))) received_host_pkt_fifo
+	        <- replicateM(mkSyncFIFO(1, defaultClock, defaultReset, pcieClock));
+	// Vector#(NUM_OF_ALTERA_PORTS, SyncFIFOIfc#(Bit#(64))) received_fwd_pkt_fifo
+	//         <- replicateM(mkSyncFIFO(1, defaultClock, defaultReset, pcieClock));
+	// Vector#(NUM_OF_ALTERA_PORTS, SyncFIFOIfc#(Bit#(64))) received_corrupted_pkt_fifo
+	//         <- replicateM(mkSyncFIFO(1, defaultClock, defaultReset, pcieClock));
+	Vector#(NUM_OF_ALTERA_PORTS, SyncFIFOIfc#(Bit#(64))) received_wrong_dst_pkt_fifo
+	        <- replicateM(mkSyncFIFO(1, defaultClock, defaultReset, pcieClock));
+	Vector#(NUM_OF_ALTERA_PORTS, SyncFIFOIfc#(Bit#(64))) latency_fifo
+	        <- replicateM(mkSyncFIFO(1, defaultClock, defaultReset, pcieClock));
+    Vector#(NUM_OF_ALTERA_PORTS, SyncFIFOIfc#(Bit#(64))) buffer_length_fifo
+	        <- replicateM(mkSyncFIFO(1, defaultClock, defaultReset, pcieClock));
+
+	Vector#(NUM_OF_ALTERA_PORTS, Reg#(Bit#(64))) num_of_time_slots_used_reg
+        <- replicateM(mkReg(0));
+	// Vector#(NUM_OF_ALTERA_PORTS, Reg#(Bit#(64))) host_pkt_transmitted_reg
+    //     <- replicateM(mkReg(0));
+	// Vector#(NUM_OF_ALTERA_PORTS, Reg#(Bit#(64))) non_host_pkt_transmitted_reg
+    //     <- replicateM(mkReg(0));
+	Vector#(NUM_OF_ALTERA_PORTS, Reg#(Bit#(64)))
+        num_of_host_pkt_received_reg <- replicateM(mkReg(0));
+	// Vector#(NUM_OF_ALTERA_PORTS, Reg#(Bit#(64)))
+    //     num_of_fwd_pkt_received_reg <- replicateM(mkReg(0));
+	// Vector#(NUM_OF_ALTERA_PORTS, Reg#(Bit#(64)))
+    //     num_of_corrupted_pkt_received_reg <- replicateM(mkReg(0));
+	Vector#(NUM_OF_ALTERA_PORTS, Reg#(Bit#(64)))
+        num_of_wrong_dst_pkt_received_reg <- replicateM(mkReg(0));
+	Vector#(NUM_OF_ALTERA_PORTS, Reg#(Bit#(64)))
+        latency_reg <- replicateM(mkReg(0));
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(Bit#(64)))
+        max_fwd_buffer_length_reg <- replicateM(mkReg(0));
+
+/*------------------------------------------------------------------------------*/
+
+                                /* Reconfigure Path */
+            /* 1 cycle to reconfigure, executes every timeslot_len cycles */
+
+/*------------------------------------------------------------------------------*/
+
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(Bit#(8)))
+        clock_within_timeslot <- replicateM(mkReg(0));
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(Coordinate))
+        current_timeslot <- replicateM(mkReg(0));
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(Phase))
+        current_phase <- replicateM(mkReg(0));
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(Bit#(64)))
+        current_epoch <- replicateM(mkReg(0));
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(Bit#(64)))
+        current_local_ptr <- replicateM(mkReg(0));
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(Bit#(64)))
+        current_global_ptr <- replicateM(mkReg(0));
+
+    // Tx neighbor.
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(ServerIndex))
+        current_neighbor <- replicateM(mkReg(maxBound));
+
+    // Signal FIFO to trigger choice of cell to send.
+    Vector#(NUM_OF_ALTERA_PORTS, Vector#(NUM_OF_SERVERS, FIFO#(void)))
+        choose_buffer_to_send_from_fifo <- replicateM(replicateM(mkFIFO));
+
+    for (Integer i = 0; i < valueof(NUM_OF_ALTERA_PORTS); i = i + 1)
+    begin
+        
+        // Here, clock_within_timeslot counts cycles up to the timeslot length, repeatedly. At the start of
+        // each time slot, it updates the neighbor acc to the schedule, and enqueues a signal to choose 
+        // the tx cell for the time slot. At the end of a timeslot, it increments the time slot and optionally 
+        // the phase & epoch.
+        // TODO: In Shoal, the timeslot is incremented when the clock is 0, and the neighbor is also reset.
+        // But because the new timeslot will reflect in the next clock cycle, it correctly sets neighbor for
+        // current timeslot. BUT if the time_slot value is used by other rules (it isn't currently), 
+        // this will be +1 of the current time slot? 
+        rule set_current_timeslot (running[i] == 1 && is_local_sched_set[i] == 1);
+        
+            if (clock_within_timeslot[i] == 0)        // New timeslot
+                begin
+                    // Set neighbor using current timeslot value.
+                    ServerIndex d = schedule_table[host_index[i]]
+                                [current_phase[i]][current_timeslot[i]];
+                    // current_neighbor[i] <= d;
+
+                    num_of_time_slots_used_reg[i] <= num_of_time_slots_used_reg[i] + 1;
+
+                    ServerIndex curr_cluster = node_cluster_map[host_index[i]];
+                    if (global_schedule[curr_cluster][current_global_ptr[i]] == curr_cluster)
+                    begin
+                        d = local_schedule[host_index[i]][current_local_ptr[i]];
+                        current_neighbor[i] <= d;
+                        current_local_ptr[i] <= (current_local_ptr[i] + 1) % fromInteger(valueof(CLUSTER_SIZE) - 1);
+                    end
+                    else
+                    begin
+                        ServerIndex tgt_cluster = global_schedule[curr_cluster][current_global_ptr[i]];
+                        ServerIndex curr_node_id = node_id_map[host_index[i]];
+                        d = global_top[tgt_cluster][curr_node_id];
+                        current_neighbor[i] <= d;
+                    end
+
+                    if (verbose)
+                        $display("[SCHED %d] New time slot at abs time %d. Set current_neighbor = %d, current_global_ptr is %d, current_local_ptr is %d",
+                            i, current_time, d, current_global_ptr[i], current_local_ptr[i]);
+
+                    // Choose whether to send local or remote cells in this timeslot.
+                    choose_buffer_to_send_from_fifo[i][d].enq(?);
+                end
+            
+            // Timelsot ends after current cycle.
+            if (clock_within_timeslot[i] == timeslot_len - 1)
+                begin
+                clock_within_timeslot[i] <= 0;
+
+                // Updates timeslot, phase, and epoch values for next clock cycle.
+                current_timeslot[i] <= (current_timeslot[i] + 1)
+                        % fromInteger(valueof(PHASE_SIZE));
+                if (current_timeslot[i] == 0)                   // New phase.
+                    current_phase[i] <= (current_phase[i] + 1) 
+                        % fromInteger(valueof(NUM_OF_PHASES));
+                if (current_phase[i] == 0)                      // New epoch.
+                    current_epoch[i] <= current_epoch[i] + 1;
+                
+                current_global_ptr[i] <= (current_global_ptr[i] + 1) % fromInteger(valueof(GLOBAL_SCHED_LENGTH));
+                
+                end
+            else
+                clock_within_timeslot[i] <= clock_within_timeslot[i] + 1;
+        endrule
+    end
+
+    /*------------------------------------------------------------------------------*/
+
+                                /* Tx Path */
+
+    /*------------------------------------------------------------------------------*/
+
+    // BRAM to store cells to forward.
+    Vector#(NUM_OF_ALTERA_PORTS, Vector#(NUM_OF_SERVERS,
+        RingBuffer#(ReadReqType, ReadResType, WriteReqType)))
+            fwd_buffer <- replicateM(replicateM
+                (mkRingBuffer(valueof(FWD_BUFFER_SIZE)*2, valueof(CELL_SIZE))));
+    
+    // State to determine next cell to send.
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(BufType))
+        buffer_to_send_from <- replicateM(mkReg(HOST));
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(ServerIndex))
+        host_flow_to_send <- replicateM(mkReg(0));
+    Vector#(NUM_OF_ALTERA_PORTS, FIFO#(ReadResType))
+        cell_to_send_fifo <- replicateM(mkSizedFIFO(2));
+    
+    // Header for outgoing cells. 
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(Bit#(HEADER_SIZE)))
+        curr_header <- replicateM(mkReg(0));
+
+    // Tx rules for each port.
+    for (Integer i = 0; i < valueof(NUM_OF_ALTERA_PORTS); i = i + 1)
+    begin
+
+
+        // Tx rules for each destination node. At most one req_*_cell rule gets fired per timeslot,
+        // depending on buffer_to_send_from type. These rules only get fired on the third clock cycle
+        // of each timeslot. It is obvious that these should only fire on a single clock cycle of the timeslot.
+        // This is the 3nd cycle because set_current_timeslot and choose_buffer_to_send_from take 1 cycle each to execute.
+        // TODO: Check whether bluespec "rules" execute in a single clock cycle? (BSV ref 6.2.2)
+        // TODO: Why not just have signal FIFOs to fire these rules, instead of checking clock_within_timeslot ??
+        for (Integer j = 0; j < valueof(NUM_OF_SERVERS); j = j + 1)
+        begin
+            // Get local cells for next local flow to send.
+            rule request_local_cell (running[i] == 1 && clock_within_timeslot[i] == 2
+                            && buffer_to_send_from[i] == HOST
+                            && host_flow_to_send[i] == fromInteger(j));        
+                cell_generator[i].host_cell_req[j].put(?);
+            endrule
+
+            // This rule may multiple times, as for each host cell request, the generator responds with
+            // packets of size BUS_WIDTH. So, each request triggers this rule CELL_SIZE/BUS_WIDTH times.
+            // Same for FWD cell requests.
+            // TODO: Should we check that all packets of the cell are transmitted to the same (correct) neighbor.
+            rule get_local_cell;
+                let d <- cell_generator[i].host_cell_res[j].get;          
+                cell_to_send_fifo[i].enq(d);
+            endrule
+
+            // Get cell to send from FWD buffer of current neighbor.
+            rule request_fwd_cell (running[i] == 1 && clock_within_timeslot[i] == 2
+                            && buffer_to_send_from[i] == FWD
+                            && current_neighbor[i] == fromInteger(j));              
+                fwd_buffer[i][j].read_request.put(makeReadReq(READ));
+            endrule
+
+            rule get_fwd_cell;
+                let d <- fwd_buffer[i][j].read_response.get;
+                cell_to_send_fifo[i].enq(d);
+            endrule
+        end
+
+        // Stat collection for buffer lengths
+        rule get_max_buffer_len (running[i] == 1);
+            Bit#(64) total_fwd_buf_len = 0;
+            for (Integer j = 0; j < valueof(NUM_OF_SERVERS); j = j + 1)
+            begin
+                total_fwd_buf_len = total_fwd_buf_len + 
+                                    fwd_buffer[i][j].elements;    
+            end
+            if(total_fwd_buf_len > max_fwd_buffer_length_reg[i])
+                max_fwd_buffer_length_reg[i] <= total_fwd_buf_len;
+        endrule
+
+        rule req_dummy_cell (running[i] == 1 && clock_within_timeslot[i] == 2
+                        && buffer_to_send_from[i] == DUMMY);
+            if (verbose)
+                $display("[SCHED %d] Requesting dummy cell", host_index[i]);
+            cell_generator[i].dummy_cell_req.put(?);
+        endrule
+
+        rule get_dummy_cell;
+            let d <- cell_generator[i].dummy_cell_res.get;
+            if (verbose)
+                $display("[SCHED %d] Enqueuing dummy cell", host_index[i]);
+            cell_to_send_fifo[i].enq(d);
+        endrule
+
+        // Rule to actually send by forwarding cell to lower layers. Only fires once we enq to cell_to_send_fifo.
+        rule send_cell (running[i] == 1);
+            let d <- toGet(cell_to_send_fifo[i]).get;
+
+            ServerIndex dst_ip = d.data.payload[484:476];
+            ServerIndex src_ip = d.data.payload[493:485];
+            Bit#(14) seq_num = d.data.payload[472:459];
+
+            Bit#(HEADER_SIZE) h = curr_header[i];
+            if (d.data.sop == 1)
+            begin
+                Bit#(HEADER_SIZE) x = {host_index[i], current_neighbor[i], '0};
+                Integer s = valueof(BUS_WIDTH) - 1;
+                Integer e = valueof(BUS_WIDTH) - valueof(HEADER_SIZE);
+                h = d.data.payload[s:e] | x;
+                curr_header[i] <= h;
+            end
+
+            // Set mac layer information in header
+            // TODO: Was Vishal doing this??
+            h[63:55] = host_index[i];         // src_mac
+            h[54:46] = current_neighbor[i];   // dst_mac
+            h[27:25] = current_phase[i];      // src_mac_phase
+
+            if (d.data.eop == 1)
+                // d.data.payload = {h, h, h, h, h, h, h, current_time};
+                // TODO
+                d.data.payload = {h, h, h, h, h, h, h, h};
+            else
+                d.data.payload = {h, h, h, h, h, h, h, h};
+
+            Bit#(1) dummy_bit = h[0];
+
+            // Put to MAC interface.
+            // for debugging purposes, only send data if host_index[i] is 3, 4 or 5
+            if (
+                // host_index[i] == 3 || host_index[i] == 4 || host_index[i] == 5 
+                // || host_index[i] == 0 
+                // || host_index[i] == 1 
+                // || host_index[i] == 2
+                True
+            )
+            begin
+                $display("[SCHED %d] Sending cell dst = %d seq_num=%d sop = %d eop = %d to neighbor %d at time %d from src_ip %d; the dummy_bit value is %d",
+                    host_index[i], dst_ip, seq_num, d.data.sop, d.data.eop,
+                    current_neighbor[i], current_time, src_ip, dummy_bit);
+                mac.mac_tx_write_req[i].put(d.data);
+            end
+            // mac.mac_tx_write_req[i].put(d.data);
+
+            
+
+            // if (verbose)
+            //     $display("[SCHED %d] Sending cell dst = %d seq_num=%d sop = %d eop = %d to neighbor %d at time %d from src_ip %d; the dummy_bit value is %d",
+            //             host_index[i], dst_ip, seq_num, d.data.sop, d.data.eop,
+            //             current_neighbor[i], current_time, src_ip, dummy_bit);
+            
+            // if (host_index[i] == 0 && verbose)
+            //     $display("[SCHED %d] At the time of sending the cell, the current clock cycle = %d",
+            //         host_index[i], clock_within_timeslot[i]);
+        endrule
+    end
+
+/*------------------------------------------------------------------------------*/
+
+                                /* Rx Path */
+
+/*------------------------------------------------------------------------------*/
+
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(ServerIndex))
+        curr_src_mac <- replicateM(mkReg(fromInteger(valueof(NUM_OF_SERVERS))));
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(ServerIndex))
+        curr_dst_mac <- replicateM(mkReg(fromInteger(valueof(NUM_OF_SERVERS))));
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(ServerIndex))
+        curr_src_ip <- replicateM(mkReg(fromInteger(valueof(NUM_OF_SERVERS))));
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(ServerIndex))
+        curr_dst_ip <- replicateM(mkReg(fromInteger(valueof(NUM_OF_SERVERS))));
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(Bit#(1)))
+        curr_dummy_bit <- replicateM(mkReg(0));
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(Bit#(HEADER_SIZE)))
+        curr_rx_header <- replicateM(mkReg(0));
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(Bit#(1)))
+        curr_corrupted_cell <- replicateM(mkReg(0));
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(Bit#(16)))
+        curr_cell_size <- replicateM(mkReg(0));
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(Phase)) 
+        curr_remaining_spray_hops <- replicateM(mkReg(0));
+    Vector#(NUM_OF_ALTERA_PORTS, Reg#(Phase)) 
+        curr_src_mac_phase <- replicateM(mkReg(0));
+
+    // Module to pick spraying hops.
+    RandomHopGenerator rng_hop <-mkRandomHopGenerator;
+
+    for (Integer i = 0; i < valueof(NUM_OF_ALTERA_PORTS); i = i + 1)
+    begin
+        // rule receive_cell (running[i] == 1);
+        rule receive_cell(is_local_sched_set[i] == 1);
+            // Get from MAC interface
+            let d <- mac.mac_rx_read_res[i].get;
+
+            ServerIndex src_mac = curr_src_mac[i];
+            ServerIndex dst_mac = curr_dst_mac[i];
+            ServerIndex src_ip = curr_src_ip[i];
+            ServerIndex dst_ip = curr_dst_ip[i];
+            Phase src_mac_phase = curr_src_mac_phase[i];
+            Phase remaining_spraying_hops = curr_remaining_spray_hops[i];
+            Bit#(1) dummy_bit = curr_dummy_bit[i];
+
+            Bit#(HEADER_SIZE) hd = curr_rx_header[i];
+
+            Bit#(1) corrupted_cell = curr_corrupted_cell[i];
+
+            // All the indicies assume BUS_WIDTH of 512; change them if you change
+            // BUS_WIDTH
+
+            Bit#(16) cell_size_cnt = curr_cell_size[i];
+
+            if (d.sop == 1)
+            begin
+                corrupted_cell = 0;
+                src_mac = d.payload[511:503];
+                dst_mac = d.payload[502:494];
+                src_ip = d.payload[493:485];
+                dst_ip = d.payload[484:476];
+                src_mac_phase = d.payload[475:473];
+                remaining_spraying_hops = d.payload[458:456];
+                dummy_bit = d.payload[448];
+
+                curr_src_mac[i] <= src_mac;
+                curr_dst_mac[i] <= dst_mac;
+                curr_src_ip[i] <= src_ip;
+                curr_dst_ip[i] <= dst_ip;
+                curr_src_mac_phase[i] <= src_mac_phase;
+                curr_remaining_spray_hops[i] <= remaining_spraying_hops;
+                curr_dummy_bit[i] <= dummy_bit;
+
+                hd = d.payload[511:448];
+                curr_rx_header[i] <= hd;
+
+                if (dst_mac != host_index[i])
+                begin
+                    if (verbose)
+                        $display("[SCHED %d] GOT WRONG PKT: src_mac=%d dst_mac=%d src_mac_phase=%d", 
+                                    host_index[i], src_mac, dst_mac, src_mac_phase);
+                    corrupted_cell = 1;
+                    num_of_wrong_dst_pkt_received_reg[i]
+                        <= num_of_wrong_dst_pkt_received_reg[i] + 1;
+                end
+
+                cell_size_cnt = fromInteger(valueof(BUS_WIDTH));
+                curr_cell_size[i] <= cell_size_cnt;
+            end
+            else
+            begin
+                cell_size_cnt = cell_size_cnt + fromInteger(valueof(BUS_WIDTH));
+                curr_cell_size[i] <= cell_size_cnt;
+            end
+
+            Bit#(14) seq_num = d.payload[472:459];
+
+            if (d.sop == 1)
+                    $display("[SCHED %d] Received cell with src_mac=%d; dst_mac=%d; src_ip=%d; dst_ip=%d; src_mac_phase=%d; remaining_spraying_hops=%d; dummy_bit=%d; seq_num=%d",
+                        host_index[i], src_mac, dst_mac, src_ip, dst_ip, src_mac_phase, remaining_spraying_hops, dummy_bit, seq_num);
+
+            // ------------- Check for corruption + deliver, completely taken from Shoal ------------
+            // TODO: Fix all hard-coded indices, define these in RingBufferTypes? 
+
+            // TODO: Assumes header size of 64 and BUS_WIDTH of 512, fixfor different values of these.
+            Bit#(BUS_WIDTH) c = {hd, hd, hd, hd, hd, hd, hd, hd};
+
+            if (corrupted_cell == 0)
+            begin
+                if (d.eop == 0)
+                begin
+                // For every packet except last, cell is set to repeated header blocks (in tx path).
+                // If this doesn't match what is receied, packet is corrupted.
+                    if (d.payload != c)
+                    begin
+                        corrupted_cell = 1;
+                        if(verbose)
+                            $display("[SCHED %d] GOT CORRUPTED un-eop PKT payload=%x   c=%x", host_index[i], d.payload[511:64], c[511:64]);
+                        // num_of_corrupted_pkt_received_reg[i]
+                        //     <= num_of_corrupted_pkt_received_reg[i] + 1;
+                    end
+                end
+                else if (d.eop == 1)
+                begin
+                // For last packet, only the last BITS_PER_CYCLE bits will be set to time of sending instead of header, check everything else.
+                    if (cell_size_cnt != fromInteger(valueof(CELL_SIZE))
+                        || d.payload[447:0] != c[447:0])
+                    begin
+                        corrupted_cell = 1;
+                        if(verbose)
+                            $display("[SCHED %d] GOT CORRUPTED PKT payload=%x   c=%x", host_index[i], d.payload[511:64], c[511:64]);
+                        // num_of_corrupted_pkt_received_reg[i]
+                        //     <= num_of_corrupted_pkt_received_reg[i] + 1;
+                    end
+
+                    if (corrupted_cell == 0 && dummy_bit == 0)
+                    begin
+                        // Collect latency stats for the cell for a single hop at MAC layer (time_recvd - time_sent).
+                        // This one-way delay could be skewed for different clocks at different FPGA boards without clock sync. 
+                        // TODO: Shoal was counting corrupted packets towards latency stats as well? Also, only one data point, not agg.
+                        // Bit#(64) send_time = d.payload[511:448];
+                        // Bit#(64) latency = current_time - send_time;
+                        // if (send_time != 0 && latency_reg[i] == 0)
+                        //     latency_reg[i] <= latency;
+
+                        // if (verbose)
+                        // begin
+                        //     $display("[SCHED %d] Received cell with src_mac=%d; src_ip=%d; dst_ip=%d; src_mac_phase=%d; seq_num=%x latency=%d cycles at phase=%d; send_time=%d; recv_time=%d",
+                        //                 host_index[i], src_mac, src_ip, dst_ip, src_mac_phase, hd[24:11], latency, current_phase[i], send_time, current_time);
+                        // end
+                        if (dst_ip == host_index[i])
+                            begin
+                            num_of_host_pkt_received_reg[i] <= num_of_host_pkt_received_reg[i] + 1;
+                            if (verbose)
+                                $display("[SCHED %d] Received host cell from %d at time %d",
+                                    host_index[i], src_ip, current_time);
+                            end
+                    end
+                end
+            end
+
+            curr_corrupted_cell[i] <= corrupted_cell;
+
+            // --------------------------- Forwarding Logic ------------------------------
+
+
+            // Put cells to forward in appropriate buffers.
+            // TODO: Fix use of valueof and Integer here!
+            if (corrupted_cell == 0 && dummy_bit == 0 && dst_ip != host_index[i])
+            begin
+                ServerIndex next_hop = fromInteger(valueof(NUM_OF_SERVERS) + 1);
+                // if (remaining_spraying_hops > 0)
+                // begin
+                //     Bit#(3) spray_slot = 0;
+                //     Phase next_phase = (src_mac_phase + 1) % fromInteger(valueof(NUM_OF_PHASES));
+                    
+                //     // We only need to select random hop if there is more than one hop possible.
+                //     if (valueof(PHASE_SIZE) > 1)
+                //     begin  
+                //         spray_slot <- rng_hop.get;
+                //     end
+                //     next_hop = schedule_table[i][next_phase][spray_slot];
+                //     remaining_spraying_hops = remaining_spraying_hops - 1;
+                //     d.payload[458:456] = remaining_spraying_hops;
+                //     if (verbose)
+                //         $display("[SCHED %d] Rx: Fwd cell to spray_hop=%d remaining spraying hops=%d on phase %d", 
+                //             host_index[i], next_hop, remaining_spraying_hops, next_phase);
+                // end
+                // else
+                // begin
+                //     // Find next phase where my coordinates don't match with the destination.
+                //     // TODO: Fix hard-code for next phase init.
+                //     Integer next_phase = 0;
+                //     if (src_mac_phase == 1) next_phase = 1;
+                //     if (src_mac_phase == 2) next_phase = 2;
+
+                //     for (Integer phase = 0; phase < valueof(NUM_OF_PHASES); phase = phase + 1)
+                //     begin
+                //         next_phase = (next_phase + 1) % valueof(NUM_OF_PHASES);
+                //         Coordinate dst_coord = get_coordinate(dst_ip, next_phase);
+                //         Coordinate my_coord = get_coordinate(host_index[i], next_phase);
+                //         // If next hop not yet found, and phase coordinate doesn't match me, only then set.
+                //         if (next_hop == fromInteger(valueof(NUM_OF_SERVERS) + 1) &&
+                //             dst_coord != my_coord) 
+                //         begin
+                //             next_hop = get_node_with_matching_coordinate(host_index[i], dst_coord, next_phase);
+                //             if (verbose)
+                //                 $display("[SCHED %d] Rx: Fwd cell to direct_hop=%d on phase=%d for dst=%d", 
+                //                         host_index[i], next_hop, next_phase, dst_ip);
+                //         end
+                //     end
+                // end
+                if (node_cluster_map[dst_ip] == node_cluster_map[host_index[i]])
+                    next_hop = dst_ip;
+                else
+                    // find the target cluster and the node that has the same id as the current node
+                    next_hop = global_top[node_cluster_map[dst_ip]][node_id_map[host_index[i]]];
+
+                if (verbose)
+                    $display("[SCHED %d] Rx: Fwd cell to next_hop=%d for dst=%d from src_ip=%d", 
+                            host_index[i], next_hop, dst_ip, src_ip);
+
+                if (!fwd_buffer[i][next_hop].full)
+                    fwd_buffer[i][next_hop].write_request.put
+                        (makeWriteReq(d.sop, d.eop, d.payload));
+                else $display("[SCHED %d] FWD BUFFER FULL!!", host_index[i]);
+            end
+
+        endrule
+    end
+
+/*------------------------------------------------------------------------------*/
+
+                                /* Shoal */
+
+/*------------------------------------------------------------------------------*/
+
+    // For each src dst pair, rule for choosing cell to send between src-dst.
+    for (Integer i = 0; i < valueof(NUM_OF_ALTERA_PORTS); i = i + 1)
+    begin
+        for (Integer j = 0; j < valueof(NUM_OF_SERVERS); j = j + 1)
+        begin
+
+            // TODO: We do need dummy cells when no local flows either. Also, to select local flow,
+            // we want to pick the next flow in round robin that has cells to send. Giceb that we 
+            // currently just pick HOST and assume HOST cells exist, this will have to change significantly,  
+            rule choose_buffer_to_send_from;
+                let d <- toGet(choose_buffer_to_send_from_fifo[i][j]).get;
+
+                // First priority to remote cells to forward.
+                if (!fwd_buffer[i][j].empty)
+                begin
+                    buffer_to_send_from[i] <= FWD;
+                    if (verbose)
+                        $display("[SCHED %d] chose to send FWD cell.", host_index[i]);
+                end
+
+                // Then send any local flows that are ready, else send dummy flows. 
+                else
+                begin                    
+                    // ------- pick host flow to send -----------
+                    // Initialize dst with next_local_flow_idx[i]
+                    // TODO: No easy way to convert from ServerIndex to dst?
+                    Integer dst = 0;
+                    // for(Integer k = 0; k < valueof(NUM_OF_SERVERS); k = k + 1)
+                    //     if (next_local_flow_idx[i] == fromInteger(k))
+                    //         dst = k;
+                    
+                    ServerIndex host_flow_chosen = fromInteger(valueof(NUM_OF_SERVERS)) + 1;
+                    // for(Integer k = 0; k < valueof(NUM_OF_SERVERS); k = k + 1)
+                    // begin
+                    //     if (!cell_generator[i].isEmpty(dst) && dst != i &&
+                    //         host_flow_chosen == fromInteger(valueof(NUM_OF_SERVERS) + 1)  
+                    //         && (node_cluster_map[current_neighbor[i]] == node_cluster_map[host_index[i]] || node_cluster_map[current_neighbor[i]] == node_cluster_map[dst]) // Only send host flows to neighbors in the same cluster.
+                    //         ) 
+                    //         host_flow_chosen = fromInteger(dst);
+                    //     dst = (dst + 1) % valueof(NUM_OF_SERVERS);
+                    // end
+
+                    dst = (i + 1) % valueof(NUM_OF_SERVERS);
+
+                    if (!cell_generator[i].isEmpty(dst) && dst != i &&
+                        host_flow_chosen == fromInteger(valueof(NUM_OF_SERVERS) + 1)  
+                        && (node_cluster_map[current_neighbor[i]] == node_cluster_map[host_index[i]] || node_cluster_map[current_neighbor[i]] == node_cluster_map[dst]) // Only send host flows to neighbors in the same cluster.
+                        ) 
+                        host_flow_chosen = fromInteger(dst);
+
+                    // ========================================
+                    // If we were to use PIEO here:
+
+                    // // does NULL exist in BSV??
+                    // Flow f = local_flow_queue.dequeue();
+                    // if (f != NULL)
+                    // begin 
+                    //     f.rank = last rank  // might not need to set this
+                    //     // how to set eligibility??
+                    //     local_flow_queue.enqueue(f);
+                    // end
+                    // else dummy cell
+
+                    // ----------------------------------------
+
+                    // At least one host flow was ready to be sent, so will choose HOST.
+                    if (host_flow_chosen != fromInteger(valueof(NUM_OF_SERVERS) + 1))
+                    begin
+                        if (verbose)
+                            $display("[SCHED %d] chose to send HOST cell, dst is %d.", host_index[i], host_flow_chosen);
+                        buffer_to_send_from[i] <= HOST;
+                        host_flow_to_send[i] <= host_flow_chosen;
+
+                        // Set host flow index for next turn. Check to not send to self.
+                        ServerIndex next_flow_idx = (host_flow_chosen + 1) % fromInteger(valueof(NUM_OF_SERVERS));
+                        if (next_flow_idx == fromInteger(i))
+                            next_local_flow_idx[i] <= (next_flow_idx + 1) % fromInteger(valueof(NUM_OF_SERVERS));
+                        else
+                            next_local_flow_idx[i] <= next_flow_idx;
+                    end
+
+                    else
+                    begin
+                        if (verbose)
+                            $display("[SCHED %d] chose to send dummy cell.", host_index[i]);
+                        buffer_to_send_from[i] <= DUMMY;
+                    end
+                end
+
+            endrule
+        end
+    end
+
+/*------------------------------------------------------------------------------*/
+
+
+/*------------------------------------------------------------------------------*/
+
+                                /* Interface */
+
+/*------------------------------------------------------------------------------*/
+
+// The WAIT_FOR_START_SIG option sets the start flag only on getting a signal from the mac.
+// This happens when the Mac receives its first cell.
+// TODO: our code might not work with this option, because if start_flag is set on first receive, 
+// the receive path is then activated activated. But we need to ensure that coordinates
+// and schedule table have been set. May need to add checks for this.
+`ifdef WAIT_FOR_START_SIG
+    for (Integer i = 0; i < valueof(NUM_OF_ALTERA_PORTS); i = i + 1)
+    begin
+        rule start_scheduler;
+            let d <- mac.start_scheduler[i].get;
+            start_flag[i] <= 1;
+        endrule
+    end
+`endif
+
+    Vector#(NUM_OF_ALTERA_PORTS, Get#(Bit#(64))) temp1;
+    // Vector#(NUM_OF_ALTERA_PORTS, Get#(Bit#(64))) temp2;
+    // Vector#(NUM_OF_ALTERA_PORTS, Get#(Bit#(64))) temp3;
+    Vector#(NUM_OF_ALTERA_PORTS, Get#(Bit#(64))) temp4;
+    // Vector#(NUM_OF_ALTERA_PORTS, Get#(Bit#(64))) temp5;
+    // Vector#(NUM_OF_ALTERA_PORTS, Get#(Bit#(64))) temp6;
+    Vector#(NUM_OF_ALTERA_PORTS, Get#(Bit#(64))) temp7;
+    Vector#(NUM_OF_ALTERA_PORTS, Get#(Bit#(64))) temp8;
+    Vector#(NUM_OF_ALTERA_PORTS, Get#(Bit#(64))) temp9;
+
+    for (Integer i = 0; i < valueof(NUM_OF_ALTERA_PORTS); i = i + 1)
+    begin
+        temp1[i] = toGet(time_slots_fifo[i]);
+    //     temp2[i] = toGet(sent_host_pkt_fifo[i]);
+    //     temp3[i] = toGet(sent_fwd_pkt_fifo[i]);
+        temp4[i] = toGet(received_host_pkt_fifo[i]);
+    //     temp5[i] = toGet(received_fwd_pkt_fifo[i]);
+    //     temp6[i] = toGet(received_corrupted_pkt_fifo[i]);
+        temp7[i] = toGet(received_wrong_dst_pkt_fifo[i]);
+        temp8[i] = toGet(latency_fifo[i]);
+        temp9[i] = toGet(buffer_length_fifo[i]);
+    end
+
+    // Should prob change name from first_host_index to fpga_idx or altera_idx
+    method Action start(ServerIndex first_host_index, Bit#(8) t);
+        timeslot_len <= t;
+        for (Integer i = 0; i < valueof(NUM_OF_ALTERA_PORTS); i = i + 1)
+        begin
+            host_index[i] <= (first_host_index
+                * fromInteger(valueof(NUM_OF_ALTERA_PORTS))) + fromInteger(i);
+`ifndef WAIT_FOR_START_SIG
+            start_flag[i] <= 1;
+`endif
+        end
+    endmethod
+
+    method Action stop();
+        for (Integer i = 0; i < valueof(NUM_OF_ALTERA_PORTS); i = i + 1)
+        begin
+            start_flag[i] <= 0;
+            running[i] <= 0;
+        end
+    endmethod
+
+    // Stat Methods
+    method Action timeSlotsCount();
+        for (Integer i = 0; i < valueof(NUM_OF_ALTERA_PORTS); i = i + 1)
+            time_slots_fifo[i].enq(num_of_time_slots_used_reg[i]);
+    endmethod
+
+	// method Action sentHostPktCount();
+    //     for (Integer i = 0; i < valueof(NUM_OF_ALTERA_PORTS); i = i + 1)
+    //         sent_host_pkt_fifo[i].enq(host_pkt_transmitted_reg[i]);
+	// endmethod
+
+	// method Action sentFwdPktCount();
+    //     for (Integer i = 0; i < valueof(NUM_OF_ALTERA_PORTS); i = i + 1)
+    //         sent_fwd_pkt_fifo[i].enq(non_host_pkt_transmitted_reg[i]);
+	// endmethod
+
+	method Action receivedHostPktCount();
+        for (Integer i = 0; i < valueof(NUM_OF_ALTERA_PORTS); i = i + 1)
+            received_host_pkt_fifo[i].enq(num_of_host_pkt_received_reg[i]);
+	endmethod
+
+	// method Action receivedFwdPktCount();
+    //     for (Integer i = 0; i < valueof(NUM_OF_ALTERA_PORTS); i = i + 1)
+    //         received_fwd_pkt_fifo[i].enq(num_of_fwd_pkt_received_reg[i]);
+	// endmethod
+
+	// method Action receivedCorruptedPktCount();
+    //     for (Integer i = 0; i < valueof(NUM_OF_ALTERA_PORTS); i = i + 1)
+    //         received_corrupted_pkt_fifo[i].enq
+    //             (num_of_corrupted_pkt_received_reg[i]);
+	// endmethod
+
+	method Action receivedWrongDstPktCount();
+        for (Integer i = 0; i < valueof(NUM_OF_ALTERA_PORTS); i = i + 1)
+            received_wrong_dst_pkt_fifo[i].enq
+                (num_of_wrong_dst_pkt_received_reg[i]);
+	endmethod
+
+	method Action latency();
+        for (Integer i = 0; i < valueof(NUM_OF_ALTERA_PORTS); i = i + 1)
+            latency_fifo[i].enq(latency_reg[i]);
+	endmethod
+
+    method Action max_fwd_buffer_length();
+        for (Integer i = 0; i < valueof(NUM_OF_ALTERA_PORTS); i = i + 1)
+            buffer_length_fifo[i].enq(max_fwd_buffer_length_reg[i]);
+    endmethod
+
+	interface Get time_slots_res = temp1;
+	// interface Get sent_host_pkt_res = temp2;
+	// interface Get sent_fwd_pkt_res = temp3;
+	interface Get received_host_pkt_res = temp4;
+	// interface Get received_fwd_pkt_res = temp5;
+	// interface Get received_corrupted_pkt_res = temp6;
+	interface Get received_wrong_dst_pkt_res = temp7;
+	interface Get latency_res = temp8;
+    interface Get max_fwd_buffer_length_res = temp9;
+endmodule

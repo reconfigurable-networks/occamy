@@ -1,6 +1,10 @@
 This is a packet-level simulator for Occamy, a semi-oblivious reconfigurable datacenter network.
 A detailed explanation of the design and algorithms can be found in the [paper](https://arxiv.org/abs/2611.29714), which will appear in NSDI 2027.
 
+This repository also contains the Occamy hardware prototype, in [`occamy-hardware-prototype/`](occamy-hardware-prototype/).
+It reproduces the prototype results in Figure 5 (bottom) and runs the congestion-control design (Appendix C); see its [README](occamy-hardware-prototype/README.md) for setup and instructions.
+The prototype uses two git submodules, so clone with `git clone --recursive`, or run `git submodule update --init` in an existing clone.
+
 Required libraries:
  - onetbb
  - boost (`program_options`, `system`, `filesystem`, `iostreams`)

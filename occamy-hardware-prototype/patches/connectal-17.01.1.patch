@@ -1,0 +1,160 @@
+diff --git a/Makefile.connectal b/Makefile.connectal
+index 5c5d3ebf..6d9233cb 100644
+--- a/Makefile.connectal
++++ b/Makefile.connectal
+@@ -54,6 +54,7 @@ variantgen.%:
+ 	    $(MAKE) --no-print-directory gentarget prebuild
+ 
+ build.%: gen.%
++	echo "$(MAKE) -C $(PROJECTDIR) --no-print-directory all"
+ 	$(MAKE) -C $(PROJECTDIR) --no-print-directory all
+ 
+ verilog.%: gen.%
+@@ -213,7 +214,7 @@ ifeq ($(NEED_ALTERA_PCIE_$(BOARD)),1)
+ 	FPGAMAKE_CONNECTALFLAGS += --xci=$(IPDIR)/$(BOARD)/synthesis/altera_pcie_sv_hip_ast_wrapper/altera_pcie_sv_hip_ast_wrapper.qip
+ 	FPGAMAKE_CONNECTALFLAGS += --xci=$(IPDIR)/$(BOARD)/synthesis/alt_xcvr_reconfig_wrapper/alt_xcvr_reconfig_wrapper.qip
+ 	#FPGAMAKE_CONNECTALFLAGS += --xci=$(IPDIR)/$(BOARD)/siv_gen2x8/siv_gen2x8.qip
+-	FPGAMAKE_CONNECTALFLAGS += --tcl=$(PROJECTDIR)/generatedbsv/$(BOARD).qsf
++	#FPGAMAKE_CONNECTALFLAGS += --tcl=$(PROJECTDIR)/generatedbsv/$(BOARD).qsf
+ 	FPGAMAKE_CONNECTALFLAGS += --tcl=$(CONNECTALDIR)/constraints/altera/$(BOARD).sdc
+ 	CONNECTALFLAGS += --bscflags="+RTS -K46777216 -RTS -demote-errors G0066:G0045 -suppress-warnings G0046:G0020:S0015:S0080:S0039"
+ endif
+@@ -292,15 +293,15 @@ ifneq ($(NEED_XILINX_PCIE_$(BOARD)),)
+ 	cd $(PROJECTDIR); BUILDCACHE_CACHEDIR=$(BUILDCACHE_CACHEDIR) $(BUILDCACHE) vivado -notrace -mode batch -source $(shell cd $(CONNECTALDIR); /bin/pwd)/scripts/connectal-synth-pcie.tcl
+ endif
+ 
+-ifneq (, $(QUARTUS_SH))
++# ifneq (, $(QUARTUS_SH))
+ # Synthesis Altera PCIe Core and PLL
+-ifeq ($(NEED_ALTERA_PCIE_$(BOARD)),1)
+-	cd $(PROJECTDIR); BUILDCACHE_CACHEDIR=$(BUILDCACHE_CACHEDIR) $(BUILDCACHE) $(QUARTUS_SH) -t $(shell cd $(CONNECTALDIR); /bin/pwd)/scripts/connectal-synth-pcie.tcl
+-endif
++#ifeq ($(NEED_ALTERA_PCIE_$(BOARD)),1)
++#	cd $(PROJECTDIR); BUILDCACHE_CACHEDIR=$(BUILDCACHE_CACHEDIR) $(BUILDCACHE) $(QUARTUS_SH) -t $(shell cd $(CONNECTALDIR); /bin/pwd)/scripts/connectal-synth-pcie.tcl
++#endif
+ 
+ # Synthesize Altera Ethernet Core
+-ifeq ($(NEED_ALTERA_ETH_$(BOARD)), 1)
+-	cd $(PROJECTDIR); BUILDCACHE_CACHEDIR=$(BUILDCACHE_CACHEDIR) $(BUILDCACHE) $(QUARTUS_SH) -t $(shell cd $(CONNECTALDIR); /bin/pwd)/scripts/connectal-synth-eth.tcl
+-endif
+-endif
++#ifeq ($(NEED_ALTERA_ETH_$(BOARD)), 1)
++#	cd $(PROJECTDIR); BUILDCACHE_CACHEDIR=$(BUILDCACHE_CACHEDIR) $(BUILDCACHE) $(QUARTUS_SH) -t $(shell cd $(CONNECTALDIR); /bin/pwd)/scripts/connectal-synth-eth.tcl
++#endif
++#endif
+ 
+diff --git a/bsv/PcieHost.bsv b/bsv/PcieHost.bsv
+index 33a6f71f..62a40799 100644
+--- a/bsv/PcieHost.bsv
++++ b/bsv/PcieHost.bsv
+@@ -59,6 +59,7 @@ import PcieEndpointS5    :: *;
+ `endif
+ `endif
+ import HostInterface     :: *;
++import PCIE::* ;
+ 
+ `ifdef XILINX_SYS_CLK
+ `define SYS_CLK_PARAM Clock sys_clk_p, Clock sys_clk_n,
+diff --git a/cpp/portal.c b/cpp/portal.c
+index 4cf780ce..97757e5b 100644
+--- a/cpp/portal.c
++++ b/cpp/portal.c
+@@ -339,6 +339,8 @@ static void initPortalHardwareOnce(void)
+ 	const char *exetype = "vsim";
+ 	bindir = 0; // the simulation driver is found in $PATH
+         argv[ind++] = (char *)"-c";
++        argv[ind++] = (char *)"-suppress";
++        argv[ind++] = (char *)"14408,16154";
+         argv[ind++] = (char *)"-sv_lib";
+         argv[ind++] = (char *)"xsimtop";
+         argv[ind++] = (char *)"work.xsimtop";
+diff --git a/scripts/Makefile.connectal.build b/scripts/Makefile.connectal.build
+index c6d3bf0f..aa80e680 100644
+--- a/scripts/Makefile.connectal.build
++++ b/scripts/Makefile.connectal.build
+@@ -95,8 +95,8 @@ else
+ endif
+ 
+ BSCOPTFLAGS= -show-schedule -aggressive-conditions -show-method-bvi
+-BSCPATHFLAGS=  -bdir $(DTOP)/obj -vdir $(DTOP)/verilog -simdir $(DTOP)/obj -info-dir $(DTOP)/obj
+-BSCFLAGS_COMMON += $(BSCWARNFLAGS) $(BSCOPTFLAGS) $(BSCPATHFLAGS) --wait-for-license
++BSCPATHFLAGS=  -bdir $(DTOP)/obj -vdir $(DTOP)/verilog -simdir $(DTOP)/obj -info-dir $(DTOP)/obj -p +:$(BSC_CONTRIB_DIR)/Libraries/FPGA/Xilinx/ -p +:$(BSC_CONTRIB_DIR)/Libraries/FPGA/Misc/
++BSCFLAGS_COMMON += $(BSCWARNFLAGS) $(BSCOPTFLAGS) $(BSCPATHFLAGS)
+ PROF_FLAGS= #-pg
+ export SIM_CFLAGS= $(CFLAGS_PROJECT) -fPIC -Ijni -I $(CONNECTALDIR)/cpp -I $(CONNECTALDIR) -I $(CONNECTALDIR)/lib/json -O $(PROF_FLAGS)
+ export SIM_CXXFLAGS= $(CXXFLAGS_PROJECT) -fPIC -Ijni -I $(CONNECTALDIR)/cpp -I $(CONNECTALDIR) -O $(PROF_FLAGS)
+diff --git a/scripts/bsvdependencies.py b/scripts/bsvdependencies.py
+index e68bab44..1677b75b 100644
+--- a/scripts/bsvdependencies.py
++++ b/scripts/bsvdependencies.py
+@@ -29,11 +29,14 @@ import bsvpreprocess
+ def getBsvPackages(bluespecdir):
+     """BLUESPECDIR is expected to be the path to the bluespec distribution.
+     The function GETBSVPACKAGES returns a list of all
+-    the packages in the prelude library of this distribution.
++    the packages in the libraries of this distribution.
+     """
+     pkgs = []
+-    for f in glob.glob('%s/Prelude/*.bo' % bluespecdir):
++    for f in glob.glob('%s/Libraries/*.bo' % bluespecdir):
+         pkgs.append(os.path.splitext(os.path.basename(f))[0])
++    if 'BSC_CONTRIB_DIR' in os.environ:
++        for f in glob.glob('%s/Libraries/FPGA/**/*.bo' % os.environ['BSC_CONTRIB_DIR']):
++            pkgs.append(os.path.splitext(os.path.basename(f))[0])
+     return pkgs
+ 
+ def bsvDependencies(bsvfile, allBsv=False, bluespecdir=None, argbsvpath=[], bsvdefine=[]):
+@@ -45,7 +48,7 @@ def bsvDependencies(bsvfile, allBsv=False, bluespecdir=None, argbsvpath=[], bsvd
+     The boolean ALLBSV will generate entries for all
+     BSV files on path.
+ 
+-    The string BLUESPECDIR will add the Prelude of
++    The string BLUESPECDIR will add the Libraries of
+     Bsv in packages.
+ 
+     The BSVDEFINE argument is passed to the
+diff --git a/scripts/generate-constraints.py b/scripts/generate-constraints.py
+index 66619919..2a3c63b9 100755
+--- a/scripts/generate-constraints.py
++++ b/scripts/generate-constraints.py
+@@ -107,8 +107,8 @@ if __name__=='__main__':
+             if boardPinInfo.has_key(pinName):
+                 pinInfo = copy.copy(boardPinInfo[pinName])
+             else:
+-                print('Missing pin description for', pin, pinName, projectPinInfo, file=sys.stderr)
+-                pinInfo['PACKAGE_PIN'] = 'fmc.%s' % (pinName)
++                print('Missing pin description for', pinName, projectPinInfo, file=sys.stderr)
++                pinInfo['LOC'] = 'fmc.%s' % (pinName)
+                 errorDetected = True
+             pinInfo[u'name'] = pin
+             for prop in projectPinInfo:
+@@ -121,7 +121,7 @@ if __name__=='__main__':
+                 print(template)
+                 print(pinInfo)
+             for k in pinInfo:
+-                if k in used+['name', 'PACKAGE_PIN', 'PIO_DIRECTION']: continue
++                if k in used+['name', 'LOC', 'PIO_DIRECTION']: continue
+                 out.write(setPropertyTemplate % {
+                         'name': pin,
+                         'prop': k,
+diff --git a/scripts/packagesource.py b/scripts/packagesource.py
+index 736b0a86..b8cc9adf 100755
+--- a/scripts/packagesource.py
++++ b/scripts/packagesource.py
+@@ -30,11 +30,14 @@ def find(name, path):
+ def getBsvPackages(bluespecdir):
+     """BLUESPECDIR is expected to be the path to the bluespec distribution.
+     The function GETBSVPACKAGES returns a list of all
+-    the packages in the prelude library of this distribution.
++    the packages in the Libraries of this distribution.
+     """
+     pkgs = []
+-    for f in glob.glob('%s/Prelude/*.bo' % bluespecdir):
++    for f in glob.glob('%s/Libraries/*.bo' % bluespecdir):
+         pkgs.append(os.path.splitext(os.path.basename(f))[0])
++    if 'BSC_CONTRIB_DIR' in os.environ:
++        for f in glob.glob('%s/Libraries/FPGA/**/*.bo' % os.environ['BSC_CONTRIB_DIR']):
++            pkgs.append(os.path.splitext(os.path.basename(f))[0])
+     return pkgs
+ 
+ 
