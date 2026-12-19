@@ -2,3 +2,6 @@ results/
 occamy/occamy-hw-simulator/vsim*/
 occamy-cc/occamy-hw-simulator/vsim*/
 transcript
+simulator/build/
+simulator/sim
+reference/simulator/out_k*

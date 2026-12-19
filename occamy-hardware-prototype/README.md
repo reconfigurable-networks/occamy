@@ -1,17 +1,16 @@
 # Occamy hardware prototype
 
-FPGA-based prototype of Occamy (NSDI 2027, "Occamy: A Semi-Oblivious Reconfigurable Datacenter
-Network"), written in Bluespec SystemVerilog. Each node's NIC implements Occamy's routing,
+FPGA-based prototype of Occamy, written in Bluespec SystemVerilog. Each node's NIC implements Occamy's routing,
 forwarding and congestion control, and a circuit switch connects the nodes. As in § 4.3, the
 network is simulated cycle-accurately in Questa: 156.25 MHz nodes, 10 Gbps Ethernet MAC models,
-64 B cells. The code builds on the Shoal and Shale prototypes, hence names like
-`ShoalMultiSimTop` and `ShaleUtil.bsv`.
+64 B cells.
 
 | Path | Contents |
 |---|---|
 | `occamy/` | 16 nodes, 2 or 4 clusters, congestion control off. Used for Fig 5 (bottom). |
 | `occamy-cc/` | 6 nodes, 2 clusters, token-based congestion control (§ 4.2, Appendix C). |
 | `scripts/` | setup, run, scoring and plotting scripts |
+| `simulator/` | the packet simulator that produced the Fig 5 simulator bars |
 | `reference/` | expected results, and inputs for the packet simulator's Fig 5 bars |
 | `connectal/`, `fpgamake/` | submodules; connectal is v17.01.1 plus `patches/connectal-17.01.1.patch` |
 
@@ -24,11 +23,11 @@ switch, `occamy-hw-simulator/` the top level, test program and `Makefile`, and
 1. **Fig 5 (bottom), prototype:** 16 nodes, permutation traffic, 1000 timeslots: 8438 host
    cells delivered with 2 clusters (goodput 0.5274) and 8868 with 4 (0.5543). The simulation is
    deterministic, so `run_fig5.sh` reproduces these exactly.
-2. **Fig 5 (bottom), simulator:** from the Occamy packet simulator (top level of this repository); values in
-   `reference/expected.json`.
+2. **Fig 5 (bottom), simulator:** from the packet simulator in `simulator/`;
+   values in `reference/expected.json`.
 3. **Fig 5 (top):** analytical model, drawn by `plot_fig5.py`.
 4. **Congestion control in hardware (§ 4.2, Appendix C):** `occamy-cc` runs with PIEO queues,
-   token return queues and per-bucket token counts, and matches the reference run.
+   token return queues and per-bucket token counts.
 
 **Limitations.** Fig 5 runs with congestion control off in both the prototype and the
 simulator. `occamy-cc` is shown at 6 nodes: a 16-node build ran out of memory (31 GB) in the
@@ -45,6 +44,7 @@ round show up as `GOT CORRUPTED PKT` / `GOT WRONG PKT`.
   license from the Intel Self-Service Licensing Center, issued for the machine's network card.
 - bsc 2023.01, bsc-contrib, Python 2.7 with `ply`, Python 3 with `matplotlib` and `numpy`,
   gcc/g++ 9, make, `flock`. The `Dockerfile` installs these.
+- For the simulator bars only: a C++20 compiler (e.g. g++ 11), boost and oneTBB.
 
 Setup takes about 5 minutes, the getting-started run about 25 minutes, and each Fig 5
 configuration about 75 minutes to build (both at once on 8 cores) plus about 1.5 hours to simulate.
@@ -104,8 +104,8 @@ been received, and counts the host cells delivered (`scripts/goodput.py`). It sh
 writes `results/fig5_bottom.pdf` from these runs plus the simulator values, and
 `results/fig5_top.pdf`; with `--paper` it plots the paper's numbers without any runs.
 
-**Simulator bars.** `reference/simulator/run_sim.sh <simulator binary> [delay]` runs the packet
-simulator (commit `100c8ba`) on the same setup. At the paper's stated 742.4 ns propagation delay
+**Simulator bars.** `make -C simulator`, then `reference/simulator/run_sim.sh [delay]` runs the
+packet simulator on the same setup (a few seconds). At the paper's stated 742.4 ns propagation delay
 it gives 8436 and 8868 cells. The paper's bars (8438 and 8864) correspond to a 6-timeslot delay.
 
 ## Building by hand
